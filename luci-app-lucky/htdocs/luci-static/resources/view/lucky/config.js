@@ -37,7 +37,18 @@ var STYLE_CSS = [
 	'	background: rgba(13, 110, 253, 0.14); color: #2b7de9 !important;',
 	'	border: 1px solid rgba(13, 110, 253, 0.35); transition: background 0.15s ease;',
 	'}',
-	'.lucky-admin-link:hover { background: rgba(13, 110, 253, 0.24); }'
+	'.lucky-admin-link:hover { background: rgba(13, 110, 253, 0.24); }',
+	'.lucky-ver-wrap { display: flex; flex-direction: column; gap: 10px; }',
+	'.lucky-update-vers { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; font-size: 13px; }',
+	'.lucky-update-vers .ver-item { display: inline-flex; align-items: center; gap: 6px; }',
+	'.lucky-update-vers .ver-name { opacity: 0.7; }',
+	'.lucky-update-vers .ver-val { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 700; padding: 2px 8px; border-radius: 4px; background: rgba(127,127,127,0.14); }',
+	'.lucky-update-vers .ver-arrow { opacity: 0.5; }',
+	'.lucky-update-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }',
+	'.lucky-update-actions .btn { display: inline-flex; align-items: center; gap: 6px; }',
+	'.lucky-update-log { max-height: 40vh; overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-all; padding: 12px 14px; border-radius: 8px; background: rgba(0,0,0,0.06); border: 1px solid rgba(127,127,127,0.2); display: none; }',
+	'.lucky-spin { display: inline-block; width: 14px; height: 14px; border: 2px solid rgba(127,127,127,0.35); border-top-color: currentColor; border-radius: 50%; animation: lucky-spin 0.8s linear infinite; vertical-align: -2px; }',
+	'@keyframes lucky-spin { to { transform: rotate(360deg); } }'
 ].join('\n');
 
 function getServiceStatus() {
@@ -90,6 +101,178 @@ function showToast(msg, type) {
 	}
 }
 
+var LUCKY_UPDATE_BIN = '/usr/libexec/lucky-update';
+var luckyUpdating = false;
+
+// 版本号归一并比较：Release tag 可能带 _beta/_alpha/_rc 等预发布后缀，
+// 而 lucky -info 的 Version 不带后缀（如 3.10.0_beta 与 3.10.0），
+// 严格相等比较会误报「发现新版本」，因此先去掉后缀再比较。
+function normalizeVersion(v) {
+	return String(v == null ? '' : v).replace(/[_-]?(alpha|beta|rc)\d*$/i, '');
+}
+function isSameVersion(a, b) {
+	return normalizeVersion(a) === normalizeVersion(b);
+}
+
+// 通过后端 --check 查询当前/最新版本（失败返回 null）
+function fetchVersionInfo() {
+	return L.resolveDefault(fs.exec(LUCKY_UPDATE_BIN, ['--check']), null).then(function (res) {
+		if (!res || res.code !== 0 || !res.stdout)
+			return null;
+		var info = {};
+		String(res.stdout).split('\n').forEach(function (line) {
+			var m = line.match(/^(current|latest)=(.*)$/);
+			if (m)
+				info[m[1]] = m[2].trim();
+		});
+		return info.latest ? info : null;
+	});
+}
+
+// 执行一键更新：把脚本完整输出展示到日志框
+function runLuckyUpdate(btn, logEl) {
+	if (luckyUpdating)
+		return;
+	luckyUpdating = true;
+
+	var origLabel = btn.textContent;
+	btn.disabled = true;
+	btn.textContent = _('更新中…');
+	logEl.style.display = 'block';
+	logEl.textContent = _('正在启动更新…') + '\n';
+
+	return fs.exec(LUCKY_UPDATE_BIN, []).then(function (res) {
+		var out = (res && res.stdout) ? res.stdout : '';
+		var err = (res && res.stderr) ? res.stderr : '';
+		logEl.textContent = out + (err ? (String.fromCharCode(10) + '[stderr]' + String.fromCharCode(10) + err) : '');
+		logEl.scrollTop = logEl.scrollHeight;
+		var ok = res && res.code === 0;
+		showToast(ok ? _('Lucky 更新完成，正在刷新页面…') : _('Lucky 更新失败，请查看日志。'), ok ? 'info' : 'danger');
+		if (ok) {
+			window.setTimeout(function () { window.location.reload(); }, 1600);
+		} else {
+			btn.disabled = false;
+			btn.textContent = origLabel;
+		}
+	}).catch(function (e) {
+		logEl.textContent = String(e && e.message ? e.message : e);
+		showToast(_('命令执行异常，请查看日志。'), 'danger');
+		btn.disabled = false;
+		btn.textContent = origLabel;
+	}).then(function () {
+		luckyUpdating = false;
+	});
+}
+
+function confirmLuckyUpdate(btn, logEl) {
+	ui.showModal(_('确认更新'), [
+		E('p', {}, _('将从网络下载并安装 Lucky 的最新版本。更新过程中 Lucky 服务会短暂重启（不会重启路由器本身），请勿关闭页面或断电。建议先在 Lucky 后台备份配置。')),
+		E('div', { 'class': 'right' }, [
+			E('button', { 'class': 'btn', 'click': ui.hideModal }, _('取消')),
+			' ',
+			E('button', {
+				'class': 'btn cbi-button-positive',
+				'click': function () { ui.hideModal(); runLuckyUpdate(btn, logEl); }
+			}, _('开始更新'))
+		])
+	]);
+}
+
+// 构造「版本 + 一键更新」融合节点：版本展示与更新操作合在同一行
+// 返回 { node, setVersion }，setVersion 用于在数据加载后更新当前版本号
+function buildVersionRow(installed, currentVersion) {
+	var state = {
+		curVer: installed ? (currentVersion || '-') : '-',
+		latestVer: null,
+		checking: false
+	};
+
+	var curVal = E('span', { 'class': 'ver-val' }, state.curVer);
+	var latestWrap = E('span', { 'class': 'ver-item', style: 'display:none;' }, [
+		E('span', { 'class': 'ver-arrow' }, '→'),
+		E('span', { 'class': 'ver-name' }, _('最新版本')),
+		E('span', { 'class': 'ver-val' }, _('未检测'))
+	]);
+	var latestVal = latestWrap.childNodes[2];
+	var hintWrap = E('span', { 'class': 'ver-item' });
+	var logEl = E('div', { 'class': 'lucky-update-log' });
+
+	function updateHint() {
+		var node;
+		if (!state.latestVer)
+			node = null;
+		else if (isSameVersion(state.latestVer, state.curVer))
+			node = E('span', { 'class': 'lucky-badge success' }, _('已是最新版本'));
+		else
+			node = E('span', { 'class': 'lucky-badge danger' }, _('发现新版本'));
+		dom.content(hintWrap, node || '');
+	}
+	updateHint();
+
+	var checkBtn = E('button', {
+		'type': 'button',
+		'class': 'btn cbi-button',
+		'click': function () {
+			if (state.checking) return;
+			state.checking = true;
+			checkBtn.disabled = true;
+			latestWrap.style.display = '';
+			latestVal.textContent = _('检测中…');
+			fetchVersionInfo().then(function (info) {
+				if (info) {
+					if (info.current && info.current !== 'unknown') {
+						state.curVer = info.current;
+						curVal.textContent = info.current;
+					}
+					state.latestVer = info.latest;
+					latestVal.textContent = info.latest;
+				} else {
+					latestVal.textContent = _('检测失败');
+				}
+				updateHint();
+			}).catch(function () {
+				latestVal.textContent = _('检测失败');
+			}).then(function () {
+				state.checking = false;
+				checkBtn.disabled = false;
+			});
+		}
+	}, _('检测最新版本'));
+
+	var updateBtn = E('button', {
+		'type': 'button',
+		'class': 'btn cbi-button-positive',
+		'click': function () { confirmLuckyUpdate(updateBtn, logEl); }
+	}, _('一键更新'));
+
+	var node = E('div', { 'class': 'lucky-ver-wrap' }, [
+		E('div', { 'class': 'lucky-update-vers' }, [
+			curVal,
+			latestWrap,
+			hintWrap
+		]),
+		E('div', { 'class': 'lucky-update-actions' }, [
+			updateBtn,
+			checkBtn,
+			E('a', {
+				'class': 'btn cbi-button',
+				'href': 'https://release.66666.host/',
+				'target': '_blank',
+				'rel': 'noopener noreferrer'
+			}, [ _('发布页'), E('span', { 'aria-hidden': 'true' }, ' ↗') ])
+		]),
+		logEl
+	]);
+
+	return {
+		node: node,
+		setVersion: function (v) {
+			state.curVer = v || '-';
+			curVal.textContent = state.curVer;
+		}
+	};
+}
+
 function setLuckyConf(configDir, key, value) {
 	var args = ['-setconf', '-key', key];
 	if (value !== '' && value !== null && value !== undefined)
@@ -101,63 +284,48 @@ function setLuckyConf(configDir, key, value) {
 			var errMsg = (res && (res.stderr || res.stdout)) ? (res.stderr || res.stdout).trim() : _('Command execution failed.');
 			return Promise.reject(new Error(errMsg));
 		}
-		return res;
+		// 配置已变更，清除信息缓存，保证页面读到最新值
+		return L.resolveDefault(fs.exec('/usr/libexec/lucky-update', ['--purge']), null).then(function() {
+			return res;
+		});
 	});
 }
 
 function queryLuckyData() {
 	var configDir = getConfigDir();
 
+	// 一次调用 /usr/libexec/lucky-update --info 取得全部信息（带服务端缓存），
+	// 避免原来分 4 次 exec（含 2 次启动 lucky，每次约 2~3s）导致页面打开很慢。
 	return Promise.all([
 		getServiceStatus(),
-		L.resolveDefault(fs.stat('/usr/bin/lucky'), null),
-		L.resolveDefault(fs.exec('/usr/bin/luckyarch'), null),
-		L.resolveDefault(fs.exec('/usr/bin/lucky', ['-info']), null)
+		L.resolveDefault(fs.exec('/usr/libexec/lucky-update', ['--info']), null)
 	]).then(function(res) {
 		var running = res[0];
-		var binStat = res[1];
-		var archRes = res[2];
-		var infoRes = res[3];
-		var arch = (archRes && archRes.code === 0 && archRes.stdout) ? archRes.stdout.trim() : '-';
-		var installed = !!(binStat && infoRes && infoRes.code === 0 && infoRes.stdout && infoRes.stdout.trim());
+		var infoRes = res[1];
+		var data = null;
+		if (infoRes && infoRes.code === 0 && infoRes.stdout) {
+			try { data = JSON.parse(infoRes.stdout.trim()); } catch (e) {}
+		}
 
-		if (!installed) {
+		if (!data || !data.installed) {
 			return {
 				running: running,
 				installed: false,
-				arch: arch,
+				arch: (data && data.arch) || '-',
 				detail: null,
 				baseConf: null,
 				configDir: configDir
 			};
 		}
 
-		var detail = null;
-		try {
-			detail = JSON.parse(infoRes.stdout.trim());
-		} catch (e) {}
-
-		return L.resolveDefault(
-			fs.exec('/usr/bin/lucky', ['-baseConfInfo', '-cd', configDir]),
-			null
-		).then(function(confRes) {
-			var baseConf = null;
-			try {
-				if (confRes && confRes.code === 0 && confRes.stdout) {
-					var parsed = JSON.parse(confRes.stdout.trim());
-					baseConf = parsed ? (parsed.BaseConfigure || null) : null;
-				}
-			} catch (e) {}
-
-			return {
-				running: running,
-				installed: true,
-				arch: arch,
-				detail: detail,
-				baseConf: baseConf,
-				configDir: configDir
-			};
-		});
+		return {
+			running: running,
+			installed: true,
+			arch: data.arch || '-',
+			detail: data.info || null,
+			baseConf: data.baseConf ? (data.baseConf.BaseConfigure || null) : null,
+			configDir: data.configdir || configDir
+		};
 	});
 }
 
@@ -183,7 +351,6 @@ return view.extend({
 			installStatus: E('div', { 'class': 'lucky-inline' }),
 			runStatus: E('div', { 'class': 'lucky-inline' }),
 			arch: E('div', { 'class': 'lucky-inline' }),
-			version: E('div', { 'class': 'lucky-inline' }),
 			compileTime: E('div', { 'class': 'lucky-inline' }),
 			adminLink: E('div', { 'class': 'lucky-inline' }),
 			loginInfo: E('div', { 'class': 'lucky-inline' }),
@@ -191,6 +358,9 @@ return view.extend({
 			safeUrl: E('div', { 'class': 'lucky-inline' }),
 			allowInternet: E('div', { 'class': 'lucky-inline' })
 		};
+
+		// 版本 + 一键更新 融合节点（在「Lucky 版本」行内展示）
+		var verRow = buildVersionRow(state.installed, (state.detail && state.detail.Version) || '-');
 
 		function refreshAll() {
 			return uci.unload('lucky')
@@ -496,20 +666,11 @@ return view.extend({
 		function renderDashboard() {
 			dom.content(refs.arch, E('span', { 'class': 'lucky-val-text' }, state.arch || '-'));
 
-			var latestBtn = E('button', {
-				'type': 'button',
-				'class': 'btn cbi-button cbi-button-action',
-				'click': function() {
-					window.open('https://release.66666.host/', '_blank', 'noopener,noreferrer');
-				}
-			}, _('Check Latest Version'));
-
 			if (!state.installed) {
 				var notInst = function() {
 					return E('span', { 'class': 'lucky-badge danger' }, _('Not installed'));
 				};
 				dom.content(refs.installStatus, notInst());
-				dom.content(refs.version, [notInst(), latestBtn]);
 				dom.content(refs.compileTime, notInst());
 				dom.content(refs.loginInfo, notInst());
 				dom.content(refs.httpPort, notInst());
@@ -523,10 +684,8 @@ return view.extend({
 			var conf = state.baseConf || {};
 
 			dom.content(refs.installStatus, E('span', { 'class': 'lucky-badge success' }, _('Installed')));
-			dom.content(refs.version, [
-				E('span', { 'class': 'lucky-val-text' }, detail.Version || '-'),
-				latestBtn
-			]);
+			if (verRow)
+				verRow.setVersion(detail.Version || '-');
 			dom.content(refs.compileTime, E('span', { 'class': 'lucky-val-text' }, detail.Date || '-'));
 
 			dom.content(refs.loginInfo, [
@@ -586,7 +745,7 @@ return view.extend({
 				makeRow(_('Installation Status'), refs.installStatus),
 				makeRow(_('Lucky Status'), refs.runStatus),
 				makeRow(_('Lucky Arch'), refs.arch),
-				makeRow(_('Lucky Version'), refs.version),
+				makeRow(_('Lucky Version'), verRow.node),
 				makeRow(_('Compilation Time'), refs.compileTime)
 			]),
 			E('div', { 'class': 'cbi-section lucky-panel' }, [
